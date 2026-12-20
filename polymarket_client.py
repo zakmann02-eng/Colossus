@@ -724,22 +724,37 @@ class PolymarketClient:
     async def get_price_15min_ago(self, market, token_id):
         now   = int(time.time())
         start = now - 20 * 60
-        data  = await self._get(
-            f"{CLOB_API}/prices-history",
-            params={"tokenId": token_id, "startTs": start, "endTs": now, "fidelity": 1},
-        )
-        if not data:
-            data = await self._get(
-                f"{CLOB_API}/prices-history",
-                params={"market": market.get("id", ""), "startTs": start, "endTs": now, "fidelity": 1},
-            )
-        history = (data or {}).get("history") or (data if isinstance(data, list) else [])
-        if not history:
-            return None
-        try:
-            return float(history[0].get("p") or history[0].get("price") or 0)
-        except Exception:
-            return None
+        # Try main CLOB first, then US gateway (US tokens may not have CLOB history)
+        for base_url in (CLOB_API, "https://gateway.polymarket.us/v1"):
+            if base_url == CLOB_API:
+                data = await self._get(
+                    f"{CLOB_API}/prices-history",
+                    params={"tokenId": token_id, "startTs": start, "endTs": now, "fidelity": 1},
+                )
+                if not data:
+                    data = await self._get(
+                        f"{CLOB_API}/prices-history",
+                        params={"market": market.get("id", ""), "startTs": start, "endTs": now, "fidelity": 1},
+                    )
+            else:
+                # US gateway — try both token and market slug
+                slug = market.get("slug") or market.get("marketSlug") or market.get("eventSlug") or ""
+                data = await self._get(
+                    f"{base_url}/prices-history",
+                    params={"tokenId": token_id, "startTs": start, "endTs": now},
+                )
+                if not data and slug:
+                    data = await self._get(
+                        f"{base_url}/prices-history",
+                        params={"slug": slug, "startTs": start, "endTs": now},
+                    )
+            history = (data or {}).get("history") or (data if isinstance(data, list) else [])
+            if history:
+                try:
+                    return float(history[0].get("p") or history[0].get("price") or 0)
+                except Exception:
+                    pass
+        return None
 
     async def get_current_price(self, token_id):
         if not token_id or len(str(token_id)) < 32:

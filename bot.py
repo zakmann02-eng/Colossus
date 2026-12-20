@@ -135,7 +135,15 @@ async def scan_markets(
     balance = await client.get_balance()
     reserve = position_mgr.get_reserve()
     tradeable = balance - reserve
-    if tradeable < MIN_TRADE_USD:
+    if balance == 0.0:
+        # get_balance returns 0.0 on both real empty account AND API failures.
+        # Don't silently block all scans — log prominently and proceed.
+        # Order placement will fail gracefully if the account truly has no funds.
+        logger.warning(
+            "BALANCE=0 — possible API error or genuinely empty account. "
+            "Proceeding with scan; order placement will verify funds. reserve=$%.2f", reserve
+        )
+    elif tradeable < MIN_TRADE_USD:
         logger.info("Tradeable balance ($%.2f - $%.2f reserve = $%.2f) too low — skipping trades",
                     balance, reserve, tradeable)
         return
@@ -331,7 +339,7 @@ async def daily_report(app: Application, pos_mgr: PositionManager) -> None:
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 async def main() -> None:
-    logger.info("Colossus starting up… build=2026-07-24-v2")
+    logger.info("Colossus starting up… build=2026-12-20-v3")
 
     global _traded_this_session
     _traded_this_session = _load_daily_count()

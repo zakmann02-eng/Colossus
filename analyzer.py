@@ -293,8 +293,8 @@ async def evaluate_market(market: dict, client: "PolymarketClient") -> TradeSign
     if learned_mult != 1.0:
         import os
         raw_amount = amount
-        lo = float(os.getenv("MIN_TRADE_USD", "0.10"))
-        hi = float(os.getenv("MAX_TRADE_USD", "1.00"))
+        lo = float(os.getenv("MIN_TRADE_USD", "1.00"))
+        hi = float(os.getenv("MAX_TRADE_USD", "3.00"))
         amount = round(max(lo, min(hi, amount * learned_mult)), 2)
         logger.info("Learned sizing applied: %.2f → %.2f (%.1fx)", raw_amount, amount, learned_mult)
 
