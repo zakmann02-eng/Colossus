@@ -218,16 +218,30 @@ class PolymarketClient:
     async def get_sports_markets(self, limit=200):
         allowed, total = await self._get_us_sdk_markets(limit)
         logger.info("Polymarket.US SDK: %d markets scanned, %d allowed", total, len(allowed))
+
+        def _merge(new_markets: list[dict]) -> None:
+            seen = {m.get("id") or m.get("conditionId") or m.get("slug") for m in allowed}
+            added = [m for m in new_markets
+                     if (m.get("id") or m.get("conditionId") or m.get("slug")) not in seen]
+            if added:
+                logger.info("Supplemental scan added %d new market(s)", len(added))
+                allowed.extend(added)
+
         # Supplemental live-game scan: no active=True filter, tight today-only date window.
         # Surfaces in-progress games that flip to active=False once underway.
         live_markets = await self._get_live_game_markets()
         if live_markets:
-            seen_ids = {m.get("id") or m.get("conditionId") or m.get("slug") for m in allowed}
-            new_live = [m for m in live_markets
-                        if (m.get("id") or m.get("conditionId") or m.get("slug")) not in seen_ids]
-            if new_live:
-                logger.info("Live-game scan added %d new market(s) not in main scan", len(new_live))
-                allowed.extend(new_live)
+            _merge(live_markets)
+
+        # Third path: /v1/markets endpoint (different from /v1/events, may surface markets
+        # not visible through the events API).
+        try:
+            direct_markets, direct_total = await self._get_us_markets_direct()
+            if direct_total > 0:
+                _merge(direct_markets)
+        except Exception as _exc:
+            logger.debug("Markets-direct scan error: %s", _exc)
+
         return allowed
 
     async def _get_live_game_markets(self) -> list[dict]:
@@ -329,6 +343,15 @@ class PolymarketClient:
                 if offset == 0 and diag_sample:
                     for s in diag_sample:
                         logger.info("LIVE-SCAN-DIAG: %s", s)
+                    # Extra: log full date fields of first event for API filter diagnostics
+                    if events:
+                        e0 = events[0]
+                        logger.info("LIVE-DATE-FIELDS[0]: endDate=%s resolutionTime=%s gameStartTime=%s startDate=%s closeTime=%s",
+                                    (e0.get("endDate") or "?")[:20],
+                                    (e0.get("resolutionTime") or "?")[:20],
+                                    (e0.get("gameStartTime") or "?")[:20],
+                                    (e0.get("startDate") or "?")[:20],
+                                    (e0.get("closeTime") or "?")[:20])
                 if len(events) < 200:
                     break
         except Exception as exc:
@@ -518,6 +541,31 @@ class PolymarketClient:
             total_scanned = 0
             _block_counts.clear()
             max_events = int(os.getenv("MAX_EVENTS_SCAN", "10000"))
+
+            # --- Probe: fetch the 20 most recently-ending events to see if current
+            # markets exist and to understand the API date fields. ---
+            try:
+                probe_data = await loop.run_in_executor(
+                    None,
+                    lambda: self._us_client.events.list({
+                        "limit": 20,
+                        "order_by": "endDate",
+                        "order_direction": "desc",
+                        "offset": 0,
+                    }),
+                )
+                probe_events = _extract_events(probe_data)
+                if probe_events:
+                    logger.info("PROBE-NEWEST-20 endDates: %s",
+                                [str(e.get("endDate","?"))[:10] for e in probe_events[:10]])
+                    logger.info("PROBE-NEWEST-20 resTimes: %s",
+                                [str(e.get("resolutionTime","?"))[:10] for e in probe_events[:10]])
+                    logger.info("PROBE-NEWEST-20 titles: %s",
+                                [str(e.get("title") or e.get("question") or "?")[:30] for e in probe_events[:5]])
+                else:
+                    logger.info("PROBE-NEWEST-20: empty response (order_by param not supported?)")
+            except Exception as _probe_exc:
+                logger.info("PROBE-NEWEST-20 failed: %s", _probe_exc)
             # Stop after this many consecutive pages with zero new allowed markets.
             # Must be > 32 — the catalog has ~32 pages of stale Nov-2025 markets
             # before the live/future markets appear at offset ~6400.
