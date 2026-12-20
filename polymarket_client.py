@@ -542,8 +542,11 @@ class PolymarketClient:
             _block_counts.clear()
             max_events = int(os.getenv("MAX_EVENTS_SCAN", "10000"))
 
-            # --- Probe: fetch the 20 most recently-ending events to see if current
-            # markets exist and to understand the API date fields. ---
+            # --- Probe: fetch the 20 most recently-ending events (no date filter)
+            # to determine if any current sports markets exist on the platform.
+            # If the newest endDate is >7 days in the past, the platform has
+            # no current markets and the full scan would be pointless. ---
+            _platform_has_current = True
             try:
                 probe_data = await loop.run_in_executor(
                     None,
@@ -556,32 +559,49 @@ class PolymarketClient:
                 )
                 probe_events = _extract_events(probe_data)
                 if probe_events:
-                    logger.info("PROBE-NEWEST-20 endDates: %s",
-                                [str(e.get("endDate","?"))[:10] for e in probe_events[:10]])
-                    logger.info("PROBE-NEWEST-20 resTimes: %s",
-                                [str(e.get("resolutionTime","?"))[:10] for e in probe_events[:10]])
-                    logger.info("PROBE-NEWEST-20 titles: %s",
+                    probe_dates = [str(e.get("endDate",""))[:10] for e in probe_events if e.get("endDate")]
+                    max_end_date = max(probe_dates) if probe_dates else ""
+                    week_ago = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
+                    logger.info("PROBE-NEWEST: max endDate on platform=%s (week_ago=%s)", max_end_date, week_ago)
+                    logger.info("PROBE-NEWEST titles: %s",
                                 [str(e.get("title") or e.get("question") or "?")[:30] for e in probe_events[:5]])
+                    if max_end_date and max_end_date < week_ago:
+                        logger.warning(
+                            "PLATFORM-STALE: most recent sports market endDate=%s is >7 days ago. "
+                            "Polymarket.US has not listed new sports markets since ~%s. "
+                            "Skipping full scan — only checking cached/futures markets.",
+                            max_end_date, max_end_date)
+                        _platform_has_current = False
                 else:
-                    logger.info("PROBE-NEWEST-20: empty response (order_by param not supported?)")
+                    logger.info("PROBE-NEWEST: empty response (order_by param may not be supported)")
             except Exception as _probe_exc:
-                logger.info("PROBE-NEWEST-20 failed: %s", _probe_exc)
+                logger.info("PROBE-NEWEST failed: %s", _probe_exc)
             # Stop after this many consecutive pages with zero new allowed markets.
             # Must be > 32 — the catalog has ~32 pages of stale Nov-2025 markets
             # before the live/future markets appear at offset ~6400.
             _dry_page_limit = int(os.getenv("SCAN_DRY_PAGE_LIMIT", "60"))
             _dry_pages = 0
 
-            # Start from the last known offset where live markets appeared,
-            # with a 2-page buffer in case new markets appear before that point.
-            # On first run (or after cache miss) this is 0 and we scan everything.
-            cached_off = max(0, self._upcoming_offset - 400)
-            if cached_off > 0:
-                logger.info("Events scan starting at cached offset=%d (saves ~%.0fs)",
-                            cached_off, cached_off / 200 * 1.2)
+            # When the platform probe found no current markets, skip the expensive
+            # full catalog scan.  Jump directly to the cached offset where futures
+            # (e.g. MLS champion) live so we can still evaluate them.
+            if not _platform_has_current:
+                cached_off = max(0, self._upcoming_offset - 400)
+                scan_range = range(cached_off, min(cached_off + 1200, max_events), 200)
+                logger.info("STALE-PLATFORM: limiting scan to %d pages around cached offset=%d",
+                            len(scan_range), cached_off)
+            else:
+                # Start from the last known offset where live markets appeared,
+                # with a 2-page buffer in case new markets appear before that point.
+                # On first run (or after cache miss) this is 0 and we scan everything.
+                cached_off = max(0, self._upcoming_offset - 400)
+                scan_range = range(cached_off, max_events, 200)
+                if cached_off > 0:
+                    logger.info("Events scan starting at cached offset=%d (saves ~%.0fs)",
+                                cached_off, cached_off / 200 * 1.2)
             _first_allowed_offset_seen = False
 
-            for offset in range(cached_off, max_events, 200):
+            for offset in scan_range:
                 prev_allowed = len(allowed)
                 page_events = await _fetch_page(offset)
                 if not page_events:
