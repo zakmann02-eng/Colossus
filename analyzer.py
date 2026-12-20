@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 MIN_PRICE    = 0.05
 MAX_PRICE    = 0.95
 MIN_VOL_24H  = 0.0   # API does not return volume24hr — gate disabled
-MAX_DAYS_OUT = 14 * 86_400  # 14 days: individual game markets only; championship futures filtered by keyword
+MAX_DAYS_OUT = 5 * 86_400  # 5 days: current day + 5 days out; individual game markets only
 MIN_TRIGGERS = 2  # any 2 of T1/T2/T3/T5; T5 counts double when present
 
 _skip_log_count = 0  # log first N skips at INFO so Railway shows why

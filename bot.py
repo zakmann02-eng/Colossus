@@ -339,7 +339,7 @@ async def daily_report(app: Application, pos_mgr: PositionManager) -> None:
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 async def main() -> None:
-    logger.info("Colossus starting up… build=2026-12-20-v5")
+    logger.info("Colossus starting up… build=2026-12-20-v6")
 
     global _traded_this_session
     _traded_this_session = _load_daily_count()

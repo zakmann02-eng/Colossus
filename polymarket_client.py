@@ -250,8 +250,8 @@ class PolymarketClient:
             return []
         loop = asyncio.get_event_loop()
         today_str    = time.strftime("%Y-%m-%d", time.gmtime())
-        # 7-day window: catches tonight's games (UTC end dates vary) and this week's schedule
-        week_str     = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 7 * 86400))
+        # 5-day window: today through today+5 (matches main scan window)
+        week_str     = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 5 * 86400))
 
         _KEEP = (
             "id", "conditionId", "question", "title",
@@ -369,7 +369,7 @@ class PolymarketClient:
     async def _get_us_markets_direct(self) -> tuple[list[dict], int]:
         """Scan /v1/markets for live/near-term game markets that may not appear in /v1/events."""
         today_str = time.strftime("%Y-%m-%d", time.gmtime())
-        week_str  = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 7 * 86400))
+        week_str  = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 5 * 86400))
 
         allowed: list[dict] = []
         total = 0
@@ -381,7 +381,6 @@ class PolymarketClient:
                 "https://gateway.polymarket.us/v1/markets",
                 params={
                     "limit": 200,
-                    "active": "true",
                     "end_date_min": today_str,
                     "end_date_max": week_str,
                     "offset": offset,
@@ -515,9 +514,12 @@ class PolymarketClient:
                 else (data or {}).get("data") or (data or {}).get("events") or (data or {}).get("results") or []
             ) if data else []
 
-        # Filter to events whose end date is today or later so we never scan
-        # the large backlog of unresolved past-season markets.
-        today_str = time.strftime("%Y-%m-%d", time.gmtime())
+        # Scan window: today through today+5 days.
+        # Upcoming games are active=False until kickoff, so we do NOT filter by
+        # active=True — that only returns in-progress games, missing all pre-game
+        # markets. We rely on _is_allowed's past-date and inactive-closed checks.
+        today_str    = time.strftime("%Y-%m-%d", time.gmtime())
+        plus5_str    = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 5 * 86400))
 
         async def _fetch_page(off: int) -> list:
             o = off
@@ -526,8 +528,8 @@ class PolymarketClient:
                     None,
                     lambda: self._us_client.events.list({
                         "limit": 200,
-                        "active": True,
                         "end_date_min": today_str,
+                        "end_date_max": plus5_str,
                         "offset": o,
                     }),
                 )
@@ -542,63 +544,15 @@ class PolymarketClient:
             _block_counts.clear()
             max_events = int(os.getenv("MAX_EVENTS_SCAN", "10000"))
 
-            # --- Probe: fetch the 20 most recently-ending events (no date filter)
-            # to determine if any current sports markets exist on the platform.
-            # If the newest endDate is >7 days in the past, the platform has
-            # no current markets and the full scan would be pointless. ---
-            _platform_has_current = True
-            try:
-                probe_data = await loop.run_in_executor(
-                    None,
-                    lambda: self._us_client.events.list({
-                        "limit": 20,
-                        "order_by": "endDate",
-                        "order_direction": "desc",
-                        "offset": 0,
-                    }),
-                )
-                probe_events = _extract_events(probe_data)
-                if probe_events:
-                    probe_dates = [str(e.get("endDate",""))[:10] for e in probe_events if e.get("endDate")]
-                    max_end_date = max(probe_dates) if probe_dates else ""
-                    week_ago = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
-                    logger.info("PROBE-NEWEST: max endDate on platform=%s (week_ago=%s)", max_end_date, week_ago)
-                    logger.info("PROBE-NEWEST titles: %s",
-                                [str(e.get("title") or e.get("question") or "?")[:30] for e in probe_events[:5]])
-                    if max_end_date and max_end_date < week_ago:
-                        logger.warning(
-                            "PLATFORM-STALE: most recent sports market endDate=%s is >7 days ago. "
-                            "Polymarket.US has not listed new sports markets since ~%s. "
-                            "Skipping full scan — only checking cached/futures markets.",
-                            max_end_date, max_end_date)
-                        _platform_has_current = False
-                else:
-                    logger.info("PROBE-NEWEST: empty response (order_by param may not be supported)")
-            except Exception as _probe_exc:
-                logger.info("PROBE-NEWEST failed: %s", _probe_exc)
             # Stop after this many consecutive pages with zero new allowed markets.
-            # Must be > 32 — the catalog has ~32 pages of stale Nov-2025 markets
-            # before the live/future markets appear at offset ~6400.
             _dry_page_limit = int(os.getenv("SCAN_DRY_PAGE_LIMIT", "60"))
             _dry_pages = 0
 
-            # When the platform probe found no current markets, skip the expensive
-            # full catalog scan.  Jump directly to the cached offset where futures
-            # (e.g. MLS champion) live so we can still evaluate them.
-            if not _platform_has_current:
-                cached_off = max(0, self._upcoming_offset - 400)
-                scan_range = range(cached_off, min(cached_off + 1200, max_events), 200)
-                logger.info("STALE-PLATFORM: limiting scan to %d pages around cached offset=%d",
-                            len(scan_range), cached_off)
-            else:
-                # Start from the last known offset where live markets appeared,
-                # with a 2-page buffer in case new markets appear before that point.
-                # On first run (or after cache miss) this is 0 and we scan everything.
-                cached_off = max(0, self._upcoming_offset - 400)
-                scan_range = range(cached_off, max_events, 200)
-                if cached_off > 0:
-                    logger.info("Events scan starting at cached offset=%d (saves ~%.0fs)",
-                                cached_off, cached_off / 200 * 1.2)
+            # With the tight 5-day window the catalog is small; always scan from 0
+            # so we don't miss markets near the front.
+            self._upcoming_offset = 0
+            scan_range = range(0, max_events, 200)
+            logger.info("Events scan: end_date_min=%s end_date_max=%s (no active filter)", today_str, plus5_str)
             _first_allowed_offset_seen = False
 
             for offset in scan_range:
